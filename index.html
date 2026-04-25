@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>WebCodecs + FFmpeg Mux</title>
+</head>
+<body>
+
+<canvas id="c" width="640" height="360"></canvas>
+
+<script src="https://unpkg.com/@ffmpeg/ffmpeg@0.12.6/dist/ffmpeg.min.js"></script>
+
+<script>
+const { createFFmpeg, fetchFile } = FFmpeg;
+const ffmpeg = createFFmpeg({ log: true });
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+const WIDTH = 640;
+const HEIGHT = 360;
+const FPS = 1;
+const DURATION = 10;
+
+// ---------------- STATE ----------------
+let state = {
+  red: {},
+  blue: {},
+  freq: 440
+};
+
+function randSize() {
+  return 30 + Math.random() * 200;
+}
+
+function randPos() {
+  return Math.random() * 400;
+}
+
+// ---------------- DRAW ----------------
+function draw() {
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+  ctx.fillStyle = "red";
+  ctx.fillRect(state.red.x, state.red.y, state.red.size, state.red.size);
+
+  ctx.fillStyle = "blue";
+  ctx.fillRect(state.blue.x, state.blue.y, state.blue.size, state.blue.size);
+
+  ctx.fillStyle = "black";
+  ctx.font = "20px Arial";
+
+  // classic label (not real filename logic)
+  ctx.fillText("output.flv", 10, 350);
+  ctx.fillText("Hz: " + state.freq, 10, 30);
+}
+
+// ---------------- PCM AUDIO (S16LE) ----------------
+function generatePCM(freq) {
+  const sampleRate = 44100;
+  const samples = sampleRate; // 1 second
+
+  const buffer = new Int16Array(samples);
+
+  for (let i = 0; i < samples; i++) {
+    const t = i / sampleRate;
+    buffer[i] = Math.sin(2 * Math.PI * freq * t) * 32767;
+  }
+
+  return buffer;
+}
+
+// ---------------- VIDEO (WEBCODECS) ----------------
+let videoChunks = [];
+let encoder;
+
+async function initEncoder() {
+  encoder = new VideoEncoder({
+    output: chunk => videoChunks.push(chunk),
+    error: console.error
+  });
+
+  encoder.configure({
+    codec: "avc1.42E01E",
+    width: WIDTH,
+    height: HEIGHT,
+    bitrate: 2_000_000,
+    framerate: FPS
+  });
+}
+
+function encodeFrame(time) {
+  const frame = new VideoFrame(canvas, {
+    timestamp: time * 1e6
+  });
+
+  encoder.encode(frame);
+  frame.close();
+}
+
+// ---------------- UPDATE ----------------
+function update() {
+  state.red = { x: randPos(), y: randPos(), size: randSize() };
+  state.blue = { x: randPos(), y: randPos(), size: randSize() };
+  state.freq = 200 + Math.floor(Math.random() * 1200);
+}
+
+// ---------------- MAIN ----------------
+(async () => {
+
+  await ffmpeg.load();
+  await initEncoder();
+
+  const audioPCMChunks = [];
+
+  for (let i = 0; i < DURATION; i++) {
+
+    update();
+    draw();
+
+    // VIDEO
+    encodeFrame(i);
+
+    // AUDIO (PCM_S16LE)
+    const pcm = generatePCM(state.freq);
+    audioPCMChunks.push(pcm);
+
+    await new Promise(r => setTimeout(r, 1000));
+  }
+
+  await encoder.flush();
+
+  // ---------------- WRITE VIDEO (H264 FRAGMENTS) ----------------
+  let videoIndex = 0;
+  for (const chunk of videoChunks) {
+    ffmpeg.FS("writeFile", `v${videoIndex++}.bin`, new Uint8Array(chunk.byteLength ? chunk : chunk));
+  }
+
+  // ---------------- WRITE AUDIO PCM ----------------
+  const flatAudio = new Int16Array(audioPCMChunks.length * 44100);
+  let offset = 0;
+
+  for (const chunk of audioPCMChunks) {
+    flatAudio.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  ffmpeg.FS("writeFile", "audio.pcm", new Uint8Array(flatAudio.buffer));
+
+  // ---------------- MUX ONLY (NO ENCODING) ----------------
+  await ffmpeg.run(
+    "-framerate", "1",
+    "-i", "v%d.bin",
+    "-f", "s16le",
+    "-ar", "44100",
+    "-ac", "1",
+    "-i", "audio.pcm",
+    "-c:v", "copy",
+    "-c:a", "aac",
+    "output.mp4"
+  );
+
+  const data = ffmpeg.FS("readFile", "output.mp4");
+
+  const blob = new Blob([data.buffer], { type: "video/mp4" });
+  const url = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "output.mp4";
+  a.click();
+
+})();
+</script>
+
+</body>
+</html>
